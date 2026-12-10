@@ -133,6 +133,7 @@ pub(crate) struct Session {
     pub(super) history_initialization: HistoryInitialization,
     pub(super) forked_from_ordinal_exclusive: Option<u64>,
     pub(super) next_internal_sub_id: AtomicU64,
+    pub(super) policy_turn_index: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -2261,6 +2262,7 @@ impl Session {
                 history_initialization,
                 forked_from_ordinal_exclusive,
                 next_internal_sub_id: AtomicU64::new(0),
+                policy_turn_index: AtomicU64::new(0),
             });
             let _ = hook_mcp_executor.session.set(Arc::downgrade(&sess));
             if let Some(startup) = &startup {

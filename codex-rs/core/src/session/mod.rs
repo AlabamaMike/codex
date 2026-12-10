@@ -5924,10 +5924,12 @@ impl Session {
     }
 
     pub(crate) fn allows_auto_compaction(&self) -> bool {
-        self.services
-            .thread_extension_data
-            .get::<compact::AutoCompactionDisabled>()
-            .is_none()
+        !crate::context_manager::policy::disables_auto_compaction()
+            && self
+                .services
+                .thread_extension_data
+                .get::<compact::AutoCompactionDisabled>()
+                .is_none()
     }
 
     pub(crate) async fn request_new_context_window(&self) {

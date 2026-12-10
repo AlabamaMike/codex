@@ -707,6 +707,7 @@ pub(crate) async fn run_turn(
                     worker_self_stop,
                     mailbox_preempted,
                     last_agent_message: sampling_request_last_agent_message,
+                    token_usage: _,
                 } = sampling_request_output;
                 let AssistantMessages {
                     final_answer,
@@ -1966,7 +1967,7 @@ async fn run_auto_compact(
     candidate: Option<Box<BackgroundCompactionCandidate>>,
 ) -> CodexResult<bool> {
     let turn_context = &step_context.turn;
-    if !sess.inline_compaction_allowed(turn_context)? {
+    if !sess.allows_auto_compaction() || !sess.inline_compaction_allowed(turn_context)? {
         return Ok(false);
     }
     if matches!(phase, CompactionPhase::PreTurn)
@@ -2302,6 +2303,10 @@ async fn run_sampling_request(
         sess.services
             .executed_tool_calls
             .attach_to_prompt(&mut prompt_input, &mut executed_tool_calls_by_output);
+        let policy_turn_index = sess.policy_turn_index.fetch_add(1, Ordering::Relaxed);
+        let policy_request_start = Instant::now();
+        let policy_application =
+            crate::context_manager::policy::apply_context_policy_from_env(&mut prompt_input).await;
         let mut prompt = build_prompt(
             prompt_input,
             step_context.as_ref(),
@@ -2367,6 +2372,15 @@ async fn run_sampling_request(
             &tool_cancellation,
         )
         .await;
+        let reported_usage = result
+            .as_ref()
+            .ok()
+            .and_then(|output| output.token_usage.as_ref());
+        policy_application.record_log(
+            policy_turn_index,
+            reported_usage,
+            policy_request_start.elapsed(),
+        );
         if SamplingInterrupt::enabled(&turn_context) && tool_cancellation.is_cancelled() {
             return Err(CodexErr::TurnAborted);
         }
@@ -2454,6 +2468,7 @@ async fn run_sampling_request(
                     worker_self_stop: false,
                     mailbox_preempted: draining_for_mailbox,
                     last_agent_message: AssistantMessages::default(),
+                    token_usage: None,
                 },
                 notify_messages,
             )));
@@ -2597,6 +2612,7 @@ struct SamplingRequestResult {
     /// Queued mail interrupted sampling and must be drained before the next request.
     mailbox_preempted: bool,
     last_agent_message: AssistantMessages,
+    token_usage: Option<codex_protocol::protocol::TokenUsage>,
 }
 
 /// The client carries IDs from added to done, so deferred items only need to suppress deltas.
@@ -3345,6 +3361,7 @@ async fn try_run_sampling_request(
     let mut answer_moderation: Option<codex_protocol::protocol::TargetedAnswerModeration> = None;
     let mut pending_assessment: Option<codex_api::GuardianAssessment> = None;
     let mut response_completed = false;
+    let mut last_token_usage: Option<codex_protocol::protocol::TokenUsage> = None;
     let mut includes_reasoning = step_context.settings.model_info.use_responses_lite;
     let accept_actor_assessments = turn_context.config.guardian_model_provider.is_none();
     let prompt = Arc::new(prompt);
@@ -3461,6 +3478,7 @@ async fn try_run_sampling_request(
                 worker_self_stop: false,
                 mailbox_preempted,
                 last_agent_message,
+                token_usage: last_token_usage,
             });
         }
         let handle_responses = trace_span!(
@@ -3541,6 +3559,7 @@ async fn try_run_sampling_request(
                     worker_self_stop: false,
                     mailbox_preempted: *draining_for_mailbox,
                     last_agent_message,
+                    token_usage: last_token_usage,
                 });
             }
             break Err(CodexErr::Stream(
@@ -3571,6 +3590,7 @@ async fn try_run_sampling_request(
                         worker_self_stop: false,
                         mailbox_preempted: true,
                         last_agent_message,
+                        token_usage: last_token_usage,
                     });
                 }
                 break Err(err);
@@ -3990,6 +4010,7 @@ async fn try_run_sampling_request(
                 .await;
                 let mut hook_output = hook_output;
                 response_work.accept_charge(&mut hook_output);
+                last_token_usage = token_usage.clone();
                 let budget_result = sess
                     .record_token_usage_info(
                         &turn_context,
@@ -4018,6 +4039,7 @@ async fn try_run_sampling_request(
                         worker_self_stop: false,
                         mailbox_preempted: *draining_for_mailbox,
                         last_agent_message,
+                        token_usage: last_token_usage,
                     });
                 }
                 if let Some(prompt) = retry_prompt {
