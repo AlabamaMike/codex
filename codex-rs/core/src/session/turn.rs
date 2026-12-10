@@ -2305,8 +2305,13 @@ async fn run_sampling_request(
             .attach_to_prompt(&mut prompt_input, &mut executed_tool_calls_by_output);
         let policy_turn_index = sess.policy_turn_index.fetch_add(1, Ordering::Relaxed);
         let policy_request_start = Instant::now();
-        let policy_application =
-            crate::context_manager::policy::apply_context_policy_from_env(&mut prompt_input).await;
+        let http_client_factory = turn_context.config.http_client_factory();
+        let policy_application = crate::context_manager::policy::apply_context_policy_from_env(
+            &mut prompt_input,
+            Some(&http_client_factory),
+            &cancellation_token,
+        )
+        .await;
         let mut prompt = build_prompt(
             prompt_input,
             step_context.as_ref(),

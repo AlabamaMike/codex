@@ -1,13 +1,19 @@
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::LazyLock;
+use std::sync::Mutex;
 use std::time::Duration;
 
+use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClient;
 use codex_http_client::HttpClientBuilder;
+use codex_http_client::HttpClientFactory;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
+use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ReasoningItemContent;
 use codex_protocol::models::ReasoningItemReasoningSummary;
@@ -16,6 +22,9 @@ use codex_protocol::protocol::TokenUsage;
 use codex_utils_output_truncation::approx_token_count;
 use serde::Deserialize;
 use serde::Serialize;
+use sha1::Digest;
+use sha1::Sha1;
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::context_manager::estimate_item_token_count;
@@ -207,16 +216,17 @@ pub(crate) fn append_policy_log(path: &Path, entry: &PolicyLogEntry) {
         warn!(path = %path.display(), error = %err, "Failed to create directory for CODEX_POLICY_LOG");
         return;
     }
-    let line = match serde_json::to_string(entry) {
-        Ok(line) => line,
+    let mut buf = match serde_json::to_vec(entry) {
+        Ok(buf) => buf,
         Err(err) => {
             warn!(error = %err, "Failed to serialize policy log entry");
             return;
         }
     };
+    buf.push(b'\n');
     match OpenOptions::new().create(true).append(true).open(path) {
         Ok(mut file) => {
-            if let Err(err) = writeln!(file, "{line}") {
+            if let Err(err) = file.write_all(&buf) {
                 warn!(path = %path.display(), error = %err, "Failed to write CODEX_POLICY_LOG entry");
             }
         }
@@ -226,14 +236,36 @@ pub(crate) fn append_policy_log(path: &Path, entry: &PolicyLogEntry) {
     }
 }
 
-pub(crate) async fn apply_context_policy_from_env(items: &mut [ResponseItem]) -> PolicyApplication {
+const PRUNER_CACHE_MAX_ENTRIES: usize = 512;
+static PRUNER_CACHE: LazyLock<Mutex<HashMap<[u8; 20], String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn pruner_cache_key(endpoint: &str, model: &str, query: &str, text: &str) -> [u8; 20] {
+    let mut hasher = Sha1::new();
+    hasher.update(endpoint.as_bytes());
+    hasher.update([0]);
+    hasher.update(model.as_bytes());
+    hasher.update([0]);
+    hasher.update(query.as_bytes());
+    hasher.update([0]);
+    hasher.update(text.as_bytes());
+    hasher.finalize().into()
+}
+
+pub(crate) async fn apply_context_policy_from_env(
+    items: &mut [ResponseItem],
+    http_client_factory: Option<&HttpClientFactory>,
+    cancellation_token: &CancellationToken,
+) -> PolicyApplication {
     let config = ContextPolicyConfig::from_env();
-    apply_context_policy(items, &config).await
+    apply_context_policy(items, &config, http_client_factory, cancellation_token).await
 }
 
 pub(crate) async fn apply_context_policy(
     items: &mut [ResponseItem],
     config: &ContextPolicyConfig,
+    http_client_factory: Option<&HttpClientFactory>,
+    cancellation_token: &CancellationToken,
 ) -> PolicyApplication {
     let input_tokens_before = estimate_items_tokens(items);
     let mut pruner_calls = 0;
@@ -246,7 +278,15 @@ pub(crate) async fn apply_context_policy(
         ContextPolicy::MaskPrune => {
             let (turn_indices, cutoff_turn) =
                 apply_observation_masking(items, config.mask_keep_last_turns);
-            pruner_calls = apply_recent_pruning(items, &turn_indices, cutoff_turn, config).await;
+            pruner_calls = apply_recent_pruning(
+                items,
+                &turn_indices,
+                cutoff_turn,
+                config,
+                http_client_factory,
+                cancellation_token,
+            )
+            .await;
         }
     }
 
@@ -360,11 +400,22 @@ fn apply_observation_masking(
     (turn_indices, cutoff_turn)
 }
 
+fn payload_is_text_only(payload: &FunctionCallOutputPayload) -> bool {
+    match &payload.body {
+        FunctionCallOutputBody::Text(_) => true,
+        FunctionCallOutputBody::ContentItems(items) => items
+            .iter()
+            .all(|item| matches!(item, FunctionCallOutputContentItem::InputText { .. })),
+    }
+}
+
 async fn apply_recent_pruning(
     items: &mut [ResponseItem],
     turn_indices: &[usize],
     cutoff_turn: usize,
     config: &ContextPolicyConfig,
+    http_client_factory: Option<&HttpClientFactory>,
+    cancellation_token: &CancellationToken,
 ) -> u64 {
     let mut candidates: Vec<(usize, String, String, String, usize)> = Vec::new();
 
@@ -381,6 +432,9 @@ async fn apply_recent_pruning(
             } => (call_id.as_str(), output),
             _ => continue,
         };
+        if !payload_is_text_only(output) {
+            continue;
+        }
         let Some(text) = output.body.to_text() else {
             continue;
         };
@@ -395,7 +449,7 @@ async fn apply_recent_pruning(
         candidates.push((idx, call_id.to_string(), query, text, estimated_tokens));
     }
 
-    if candidates.is_empty() {
+    if candidates.is_empty() || cancellation_token.is_cancelled() {
         return 0;
     }
 
@@ -411,38 +465,86 @@ async fn apply_recent_pruning(
     };
 
     let endpoint = resolve_chat_completions_url(pruner_url);
-    let client = match HttpClientBuilder::new().build_direct() {
-        Ok(client) => client,
-        Err(err) => {
-            warn!(
-                error = %err,
-                "mask_prune: failed to construct HTTP client; falling back to unpruned tool outputs"
-            );
-            return 0;
-        }
-    };
+    let mut client: Option<HttpClient> = None;
     let mut pruner_calls = 0u64;
 
     for (idx, call_id, query, text, estimated_tokens) in candidates {
-        pruner_calls += 1;
-        match call_pruner(
-            &client,
-            &endpoint,
-            &config.pruner_model,
-            config.pruner_api_key.as_deref(),
-            config.pruner_timeout,
-            &query,
-            &text,
-        )
-        .await
+        if cancellation_token.is_cancelled() {
+            break;
+        }
+
+        let cache_key = pruner_cache_key(&endpoint, &config.pruner_model, &query, &text);
+        if let Some(cached) = PRUNER_CACHE
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&cache_key).cloned())
         {
-            Ok(pruned) => match &mut items[idx] {
+            match &mut items[idx] {
                 ResponseItem::FunctionCallOutput { output, .. }
                 | ResponseItem::CustomToolCallOutput { output, .. } => {
-                    output.body = FunctionCallOutputBody::Text(pruned);
+                    output.body = FunctionCallOutputBody::Text(cached);
                 }
                 _ => {}
-            },
+            }
+            continue;
+        }
+
+        let http_client = match &client {
+            Some(existing) => existing,
+            None => {
+                let built = match http_client_factory {
+                    Some(factory) => factory
+                        .build_client(&endpoint, ClientRouteClass::Other)
+                        .map_err(|err| err.to_string()),
+                    None => HttpClientBuilder::new()
+                        .build_direct()
+                        .map_err(|err| err.to_string()),
+                };
+                match built {
+                    Ok(built) => client.insert(built),
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "mask_prune: failed to construct HTTP client; falling back to unpruned tool outputs"
+                        );
+                        return pruner_calls;
+                    }
+                }
+            }
+        };
+
+        pruner_calls += 1;
+        let prune_result = tokio::select! {
+            biased;
+            () = cancellation_token.cancelled() => {
+                break;
+            }
+            result = call_pruner(
+                http_client,
+                &endpoint,
+                &config.pruner_model,
+                config.pruner_api_key.as_deref(),
+                config.pruner_timeout,
+                &query,
+                &text,
+            ) => result,
+        };
+        match prune_result {
+            Ok(pruned) => {
+                if let Ok(mut cache) = PRUNER_CACHE.lock() {
+                    if cache.len() >= PRUNER_CACHE_MAX_ENTRIES {
+                        cache.clear();
+                    }
+                    cache.insert(cache_key, pruned.clone());
+                }
+                match &mut items[idx] {
+                    ResponseItem::FunctionCallOutput { output, .. }
+                    | ResponseItem::CustomToolCallOutput { output, .. } => {
+                        output.body = FunctionCallOutputBody::Text(pruned);
+                    }
+                    _ => {}
+                }
+            }
             Err(err) => {
                 warn!(
                     call_id = %call_id,
@@ -783,7 +885,8 @@ mod tests {
             mask_keep_last_turns: 10,
             ..Default::default()
         };
-        let applied = apply_context_policy(&mut prompt_input, &config).await;
+        let cancel = CancellationToken::new();
+        let applied = apply_context_policy(&mut prompt_input, &config, None, &cancel).await;
 
         assert_eq!(applied.policy, ContextPolicy::Mask);
         assert!(applied.input_tokens_after < applied.input_tokens_before);
@@ -893,10 +996,25 @@ mod tests {
             ..Default::default()
         };
 
-        let applied = apply_context_policy(&mut items, &config).await;
+        let cancel = CancellationToken::new();
+        let mut second_request_items = items.clone();
+        let applied = apply_context_policy(&mut items, &config, None, &cancel).await;
         assert_eq!(applied.policy, ContextPolicy::MaskPrune);
         assert_eq!(applied.pruner_calls, 1);
         assert!(applied.input_tokens_after < applied.input_tokens_before);
+
+        // A second sampling request with the same unmasked output should hit the cache.
+        let applied_cached =
+            apply_context_policy(&mut second_request_items, &config, None, &cancel).await;
+        assert_eq!(applied_cached.pruner_calls, 0);
+        if let ResponseItem::FunctionCallOutput { output, .. } = &second_request_items[6] {
+            assert_eq!(
+                output.text_content().unwrap(),
+                "src/foo.py:42: ValueError: bad input"
+            );
+        } else {
+            panic!("expected cached recent_large output");
+        }
 
         // Verify the request sent to the mock pruner included the assistant query.
         let received = server.received_requests().await.expect("requests");
@@ -955,7 +1073,8 @@ mod tests {
             ..Default::default()
         };
 
-        let applied = apply_context_policy(&mut items, &config).await;
+        let cancel = CancellationToken::new();
+        let applied = apply_context_policy(&mut items, &config, None, &cancel).await;
         assert_eq!(applied.pruner_calls, 1);
         assert_eq!(applied.input_tokens_before, applied.input_tokens_after);
         if let ResponseItem::FunctionCallOutput { output, .. } = &items[3] {
@@ -986,13 +1105,20 @@ mod tests {
             pruner_timeout: Duration::from_millis(50),
             ..Default::default()
         };
-        let applied_timeout = apply_context_policy(&mut items, &timeout_config).await;
+        let applied_timeout = apply_context_policy(&mut items, &timeout_config, None, &cancel).await;
         assert_eq!(applied_timeout.pruner_calls, 1);
         if let ResponseItem::FunctionCallOutput { output, .. } = &items[3] {
             assert_eq!(output.text_content().unwrap(), large_output);
         } else {
             panic!("expected FunctionCallOutput");
         }
+
+        // Case 3: Cancelled turn token skips pruner HTTP calls immediately.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let applied_cancelled =
+            apply_context_policy(&mut items, &timeout_config, None, &cancelled).await;
+        assert_eq!(applied_cancelled.pruner_calls, 0);
     }
 
     #[test]
